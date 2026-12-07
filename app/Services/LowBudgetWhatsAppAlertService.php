@@ -7,7 +7,6 @@ use App\Support\Helpers;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Log;
 use InvalidArgumentException;
-use RuntimeException;
 
 class LowBudgetWhatsAppAlertService
 {
@@ -23,26 +22,27 @@ class LowBudgetWhatsAppAlertService
             return 0;
         }
 
-        $accessToken = config('services.whatsapp.access_token');
+        $apiKey = config('services.whatsapp.api_key');
         $phoneNumberId = config('services.whatsapp.phone_number_id');
-        $version = config('services.meta.graph_api_version');
 
-        if (! is_string($accessToken) || trim($accessToken) === '') {
+        $baseUrl = rtrim(
+            config('services.whatsapp.api_url', 'https://partnersv1.pinbot.ai/v3'),
+            '/'
+        );
+
+        if (!is_string($apiKey) || trim($apiKey) === '') {
             throw new InvalidArgumentException(
-                'Configure WHATSAPP_ACCESS_TOKEN with a valid WhatsApp Business Cloud API token.'
+                'Configure WHATSAPP_API_KEY.'
             );
         }
 
-        if (! is_string($phoneNumberId) || ! ctype_digit(trim($phoneNumberId))) {
-            throw new InvalidArgumentException('Configure a valid WHATSAPP_PHONE_NUMBER_ID.');
-        }
-
-        if (! is_string($version) || ! preg_match('/^v\d+(?:\.\d+)?$/D', $version)) {
-            throw new InvalidArgumentException('Configure a valid META_GRAPH_API_VERSION.');
-        }
-
-        if (! str_contains($version, '.')) {
-            $version .= '.0';
+        if (
+            !is_string($phoneNumberId)
+            || !ctype_digit(trim($phoneNumberId))
+        ) {
+            throw new InvalidArgumentException(
+                'Configure a valid WHATSAPP_PHONE_NUMBER_ID.'
+            );
         }
 
         $sent = 0;
@@ -57,6 +57,7 @@ class LowBudgetWhatsAppAlertService
             ->get();
 
         foreach ($assignments as $assignment) {
+
             if (empty($assignment->campaign_ids)) {
                 continue;
             }
@@ -66,108 +67,228 @@ class LowBudgetWhatsAppAlertService
                 $assignment->from_date->toDateString(),
                 $assignment->to_date->toDateString()
             );
+
             $spent = round($spentExclGst * (1 + $gstRate), 2);
-            $available = round((float) $assignment->budget - $spent, 2);
 
-            // Log::info('Low budget check', [
-            //     'assignment'   => $assignment->id,
-            //     'available'    => $available,
-            //     'limit'        => Helpers::LOW_BUDGET_LIMIT,
-            //     'already_sent' => $assignment->low_budget_alert_sent_at,
-            // ]);
+            $budget = round((float) $assignment->budget, 2);
 
+            $available = round($budget - $spent, 2);
+
+            // Reset alert status when sufficient budget is available.
             if ($available > Helpers::LOW_BUDGET_LIMIT) {
+
                 if ($assignment->low_budget_alert_sent_at !== null) {
-                    $assignment->forceFill(['low_budget_alert_sent_at' => null])->save();
+                    $assignment->forceFill([
+                        'low_budget_alert_sent_at' => null,
+                    ])->save();
                 }
 
                 continue;
             }
 
+            // Prevent duplicate alerts.
             if ($assignment->low_budget_alert_sent_at !== null) {
                 continue;
             }
 
-            foreach ($recipients as $recipient) {
-                $template = [
-                    'name' => config('services.whatsapp.low_budget_template', 'low_budget_alert'),
-                    'language' => [
-                        'code' => config('services.whatsapp.template_language', 'en_US'),
+            $clientName = $assignment->client?->name ?? 'Unknown client';
+
+            $contactPerson = $assignment->client?->contact_person ?? 'Team';
+
+            $serviceName = $assignment->title
+                ?: 'Service #' . $assignment->id;
+
+            $fromDate = $assignment->from_date->format('d-m-Y');
+            $toDate = $assignment->to_date->format('d-m-Y');
+
+            // WhatsApp approved template.
+            $template = [
+                'name' => config(
+                    'services.whatsapp.low_budget_template',
+                    'campaign_alert'
+                ),
+
+                'language' => [
+                    'code' => config(
+                        'services.whatsapp.template_language',
+                        'en'
+                    ),
+                ],
+
+                'components' => [
+                    [
+                        'type' => 'body',
+
+                        'parameters' => [
+                            [
+                                'type' => 'text',
+                                'text' => (string) $contactPerson,
+                            ],
+                            [
+                                'type' => 'text',
+                                'text' => (string) $clientName,
+                            ],
+                            [
+                                'type' => 'text',
+                                'text' => (string) $serviceName,
+                            ],
+                            [
+                                'type' => 'text',
+                                'text' => $fromDate,
+                            ],
+                            [
+                                'type' => 'text',
+                                'text' => $toDate,
+                            ],
+                            [
+                                'type' => 'text',
+                                'text' => number_format($budget, 2, '.', ''),
+                            ],
+                            [
+                                'type' => 'text',
+                                'text' => number_format($spent, 2, '.', ''),
+                            ],
+                            [
+                                'type' => 'text',
+                                'text' => number_format($available, 2, '.', ''),
+                            ],
+                        ],
                     ],
+                ],
+            ];
+
+            $url = $baseUrl . '/' . trim($phoneNumberId) . '/messages';
+
+            $successfulRecipients = 0;
+            $failedRecipients = [];
+
+            // Send separately to every configured WhatsApp number.
+            foreach ($recipients as $recipient) {
+
+                $payload = [
+                    'messaging_product' => 'whatsapp',
+                    'recipient_type' => 'individual',
+                    'to' => $recipient,
+                    'type' => 'template',
+                    'template' => $template,
                 ];
 
-                if (config('services.whatsapp.template_has_params', true)) {
-                    $template['components'] = [[
-                        'type' => 'body',
-                        'parameters' => [
-                            ['type' => 'text', 'text' => $assignment->client?->name ?? 'Unknown client'],
-                            ['type' => 'text', 'text' => $assignment->title ?: 'Service #' . $assignment->id],
-                            ['type' => 'text', 'text' => '₹' . number_format($available, 2)],
-                            ['type' => 'text', 'text' => '₹' . number_format($spent, 2)],
-                            ['type' => 'text', 'text' => '₹' . number_format((float) $assignment->budget)],
-                        ],
-                    ]];
-                }
+                try {
 
-                $response = Http::acceptJson()
-                    ->withToken(trim($accessToken))
-                    ->timeout(15)
-                    ->post("https://graph.facebook.com/{$version}/" . trim($phoneNumberId) . '/messages', [
-                        'messaging_product' => 'whatsapp',
-                        'to' => $recipient,
-                        'type' => 'template',
-                        'template' => $template,
-                    ]);
+                    $response = Http::acceptJson()
+                        ->withHeaders([
+                            'apikey' => trim($apiKey),
+                            'Content-Type' => 'application/json',
+                        ])
+                        ->timeout(30)
+                        ->post($url . '?' . http_build_query([
+                            'apikey' => trim($apiKey),
+                        ]), $payload);
 
-                if (! $response->successful()) {
-                    $errorCode = (int) $response->json('error.code');
-                    Log::error('WhatsApp low-budget alert failed', [
-                        'status'     => $response->status(),
-                        'body'       => $response->json(),
-                        'recipient'  => $recipient,
-                        'assignment' => $assignment->id,
-                    ]);
+                    if (!$response->successful()) {
 
-                    $errorMessage = $errorCode === 190
-                        ? 'Meta error 190: WHATSAPP_ACCESS_TOKEN is invalid or expired. Replace it with a valid WhatsApp Business Cloud API token.'
-                        : ($response->json('error.message') ?? $response->body());
+                        $errorMessage = $response->json('message')
+                            ?? $response->body();
 
-                    throw new RuntimeException(
-                        'WhatsApp low-budget alert failed (HTTP ' . $response->status() . '): '
-                            . $errorMessage
+                        $failedRecipients[] = $recipient;
+
+                        Log::error(
+                            'Pinbot WhatsApp message failed',
+                            [
+                                'assignment' => $assignment->id,
+                                'recipient' => $recipient,
+                                'status' => $response->status(),
+                                'error' => $errorMessage,
+                            ]
+                        );
+
+                        continue;
+                    }
+
+                    $successfulRecipients++;
+                    $sent++;
+
+                    Log::info(
+                        'Pinbot WhatsApp message sent successfully',
+                        [
+                            'assignment' => $assignment->id,
+                            'recipient' => $recipient,
+                            'response' => $response->json(),
+                        ]
                     );
+
+                } catch (\Throwable $e) {
+
+                    $failedRecipients[] = $recipient;
+
+                    Log::error(
+                        'Pinbot WhatsApp connection/error',
+                        [
+                            'assignment' => $assignment->id,
+                            'recipient' => $recipient,
+                            'message' => $e->getMessage(),
+                        ]
+                    );
+
+                    // Continue sending to remaining recipients.
+                    continue;
                 }
             }
 
-            $assignment->forceFill(['low_budget_alert_sent_at' => now()])->save();
-            $sent++;
+            // Mark as sent only when every recipient succeeds.
+            if (empty($failedRecipients)) {
+
+                $assignment->forceFill([
+                    'low_budget_alert_sent_at' => now(),
+                ])->save();
+
+                Log::info(
+                    'All WhatsApp recipients notified',
+                    [
+                        'assignment' => $assignment->id,
+                        'total_recipients' => count($recipients),
+                        'successful' => $successfulRecipients,
+                    ]
+                );
+
+            } else {
+
+                Log::warning(
+                    'Some WhatsApp recipients were not notified',
+                    [
+                        'assignment' => $assignment->id,
+                        'successful' => $successfulRecipients,
+                        'failed_recipients' => $failedRecipients,
+                    ]
+                );
+            }
         }
 
+        // Number of successful individual WhatsApp API submissions.
         return $sent;
     }
 
     /**
+     * Get and normalize multiple WhatsApp recipients.
+     *
      * @return list<string>
      */
     private function recipients(): array
     {
         $configured = config('services.whatsapp.alert_numbers');
 
-        if (! is_string($configured) || trim($configured) === '') {
+        if (!is_string($configured) || trim($configured) === '') {
             return [];
         }
 
         $recipients = [];
 
         foreach (explode(',', $configured) as $number) {
-            $number = trim($number);
-            if ($number === '') {
-                continue;
-            }
 
-            $number = preg_replace('/\D+/', '', $number);
-            if (! is_string($number)) {
-                throw new InvalidArgumentException('WHATSAPP_ALERT_NUMBERS contains an invalid phone number.');
+            $number = preg_replace('/\D+/', '', trim($number));
+
+            if (!is_string($number) || $number === '') {
+                continue;
             }
 
             if (strlen($number) === 11 && str_starts_with($number, '0')) {
@@ -175,19 +296,26 @@ class LowBudgetWhatsAppAlertService
             }
 
             if (strlen($number) === 10) {
-                $countryCode = config('services.whatsapp.default_country_code');
-                if (! is_string($countryCode) || ! preg_match('/^\d{1,3}$/D', $countryCode)) {
+
+                $countryCode = config(
+                    'services.whatsapp.default_country_code'
+                );
+
+                if (
+                    !is_string($countryCode)
+                    || !preg_match('/^\d{1,3}$/D', $countryCode)
+                ) {
                     throw new InvalidArgumentException(
-                        'Configure a valid WHATSAPP_DEFAULT_COUNTRY_CODE for local phone numbers.'
+                        'Configure a valid WHATSAPP_DEFAULT_COUNTRY_CODE.'
                     );
                 }
 
                 $number = $countryCode . $number;
             }
 
-            if (! preg_match('/^\d{8,15}$/D', $number)) {
+            if (!preg_match('/^\d{8,15}$/D', $number)) {
                 throw new InvalidArgumentException(
-                    'Each WHATSAPP_ALERT_NUMBERS value must be a local 10-digit number or contain 8 to 15 digits.'
+                    'Invalid WhatsApp recipient number: ' . $number
                 );
             }
 

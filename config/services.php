@@ -36,13 +36,18 @@ return [
     ],
 
     'whatsapp' => [
-        'access_token'         => env('WHATSAPP_ACCESS_TOKEN'),
+        'api_url'              => env('WHATSAPP_API_URL', 'https://partnersv1.pinbot.ai/v3'),
+        'api_key'              => env('WHATSAPP_API_KEY'),
         'phone_number_id'      => env('WHATSAPP_PHONE_NUMBER_ID'),
         'alert_numbers'        => env('WHATSAPP_ALERT_NUMBERS'),
         'default_country_code' => env('WHATSAPP_DEFAULT_COUNTRY_CODE', '91'),
-        'low_budget_template'  => env('WHATSAPP_LOW_BUDGET_TEMPLATE', 'low_budget_alert'),
-        'template_language'    => env('WHATSAPP_TEMPLATE_LANGUAGE', 'en_US'),
-        'template_has_params'  => env('WHATSAPP_TEMPLATE_HAS_PARAMS', true),
+
+        'low_budget_template'  => env(
+            'WHATSAPP_LOW_BUDGET_TEMPLATE',
+            'campaign_alert'
+        ),
+
+        'template_language'    => env('WHATSAPP_TEMPLATE_LANGUAGE', 'en'),
     ],
 
     'meta' => [
